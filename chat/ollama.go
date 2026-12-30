@@ -1,0 +1,182 @@
+package chat
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"softwares.drimotta.dev/llm-connector/meter"
+	"softwares.drimotta.dev/llm-connector/policy"
+)
+
+const defaultOllamaEndpoint = "http://127.0.0.1:11434"
+
+// OllamaConfig configures an Ollama /api/chat provider adapter.
+type OllamaConfig struct {
+	Name       string
+	Model      string
+	Endpoint   string
+	LocalOnly  bool
+	NumCtx     int
+	Seed       *int
+	HTTPClient *http.Client
+	Observer   meter.Observer
+}
+
+// Ollama implements Provider against a local (or explicitly opted-in remote)
+// Ollama server.
+type Ollama struct {
+	base   baseClient
+	numCtx int
+	seed   *int
+}
+
+// NewOllama validates endpoint privacy policy and constructs an Ollama provider.
+func NewOllama(cfg OllamaConfig) (*Ollama, error) {
+	name := firstNonEmpty(cfg.Name, "ollama")
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		return nil, fmt.Errorf("ollama provider %q requires a model name", name)
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	if endpoint == "" {
+		endpoint = defaultOllamaEndpoint
+	}
+	if err := policy.ValidateLocalEndpoint(name, endpoint, cfg.LocalOnly); err != nil {
+		return nil, err
+	}
+	return &Ollama{
+		base: baseClient{
+			name:      name,
+			kind:      "ollama",
+			model:     model,
+			endpoint:  endpoint,
+			localOnly: cfg.LocalOnly,
+			client:    defaultClient(cfg.HTTPClient),
+			observer:  cfg.Observer,
+		},
+		numCtx: cfg.NumCtx,
+		seed:   cfg.Seed,
+	}, nil
+}
+
+func (o *Ollama) Name() string    { return o.base.name }
+func (o *Ollama) Model() string   { return o.base.model }
+func (o *Ollama) LocalOnly() bool { return o.base.localOnly }
+
+// HealthCheck verifies the Ollama server responds on /api/tags.
+func (o *Ollama) HealthCheck(ctx context.Context) error {
+	return o.base.getOK(ctx, o.base.endpoint+"/api/tags", nil)
+}
+
+// Chat sends a non-streaming /api/chat request to Ollama, emitting a
+// meter.CallEvent on both success and failure.
+func (o *Ollama) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, err error) {
+	callID := meter.NewCallID()
+	started := time.Now().UTC()
+	defer func() {
+		resp.CallID = callID
+		resp.Duration = time.Since(started)
+		o.base.emit(ctx, callID, started, resp, err)
+	}()
+
+	msgs := make([]map[string]any, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		om := map[string]any{"role": string(m.Role), "content": m.Content}
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]map[string]any, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				tcs = append(tcs, map[string]any{
+					"function": map[string]any{"name": tc.Name, "arguments": tc.Arguments},
+				})
+			}
+			om["tool_calls"] = tcs
+		}
+		msgs = append(msgs, om)
+	}
+
+	payload := map[string]any{
+		"model":    o.base.model,
+		"messages": msgs,
+		"stream":   false,
+	}
+	if len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        td.Name,
+					"description": td.Description,
+					"parameters":  td.Parameters,
+				},
+			})
+		}
+		payload["tools"] = tools
+	}
+	if len(req.JSONSchema) > 0 {
+		payload["format"] = req.JSONSchema
+	} else if req.JSONMode {
+		payload["format"] = "json"
+	}
+
+	opts := map[string]any{}
+	if o.numCtx > 0 {
+		opts["num_ctx"] = o.numCtx
+	}
+	if req.Temperature != nil {
+		opts["temperature"] = *req.Temperature
+	}
+	if req.MaxTokens > 0 {
+		opts["num_predict"] = req.MaxTokens
+	}
+	if req.Seed != nil {
+		opts["seed"] = *req.Seed
+	} else if o.seed != nil {
+		opts["seed"] = *o.seed
+	}
+	if len(opts) > 0 {
+		payload["options"] = opts
+	}
+
+	var parsed struct {
+		Model   string `json:"model"`
+		Message struct {
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Function struct {
+					Name      string         `json:"name"`
+					Arguments map[string]any `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"message"`
+		PromptEvalCount int    `json:"prompt_eval_count"`
+		EvalCount       int    `json:"eval_count"`
+		Error           string `json:"error,omitempty"`
+	}
+	if err := o.base.postJSON(ctx, o.base.endpoint+"/api/chat", nil, payload, &parsed); err != nil {
+		return ChatResponse{}, fmt.Errorf("ollama: %w", err)
+	}
+	if parsed.Error != "" {
+		return ChatResponse{}, fmt.Errorf("ollama error: %s", parsed.Error)
+	}
+
+	out := ChatResponse{
+		Content: parsed.Message.Content,
+		Model:   firstNonEmpty(parsed.Model, o.base.model),
+		Usage: meter.Usage{
+			InputTokens:  parsed.PromptEvalCount,
+			OutputTokens: parsed.EvalCount,
+		}.Normalize(),
+	}
+	for i, tc := range parsed.Message.ToolCalls {
+		out.ToolCalls = append(out.ToolCalls, ToolCall{
+			ID:        fmt.Sprintf("call-%d", i+1),
+			Name:      tc.Function.Name,
+			Arguments: tc.Function.Arguments,
+		})
+	}
+	return out, nil
+}

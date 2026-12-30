@@ -408,9 +408,23 @@ func parseNDJSON(raw string) (string, meter.Usage) {
 }
 
 func extractContent(m map[string]any) string {
-	for _, key := range []string{"result", "response", "content", "output", "text"} {
-		if v, ok := m[key].(string); ok && v != "" {
-			return v
+	// Check structured_output first because CLIs invoked with --json-schema
+	// (such as agy and claude) place the schema-validated value there while
+	// leaving response empty or conversational.
+	for _, key := range []string{"structured_output", "result", "response", "content", "output", "text"} {
+		val, ok := m[key]
+		if !ok || val == nil {
+			continue
+		}
+		switch v := val.(type) {
+		case string:
+			if v != "" {
+				return v
+			}
+		case map[string]any, []any:
+			if encoded, err := json.Marshal(v); err == nil {
+				return string(encoded)
+			}
 		}
 	}
 	return ""

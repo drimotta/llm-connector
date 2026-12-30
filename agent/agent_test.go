@@ -332,6 +332,77 @@ func TestJSONEnvelopeSkipsLeadingLogLines(t *testing.T) {
 	}
 }
 
+func TestExtractContentStructuredOutputAndNestedJSON(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantContent string
+		wantIn      int
+		wantOut     int
+	}{
+		{
+			name:        "structured_output object when response is empty",
+			raw:         `{"conversation_id":"c1","status":"SUCCESS","response":"","structured_output":{"plan":"ship"},"usage":{"input_tokens":10,"output_tokens":5}}`,
+			wantContent: `{"plan":"ship"}`,
+			wantIn:      10,
+			wantOut:     5,
+		},
+		{
+			name:        "response as json object",
+			raw:         `{"conversation_id":"c2","status":"SUCCESS","response":{"ok":true,"count":2},"usage":{"input_tokens":8,"output_tokens":3}}`,
+			wantContent: `{"count":2,"ok":true}`,
+			wantIn:      8,
+			wantOut:     3,
+		},
+		{
+			name:        "structured_output takes precedence over prose response",
+			raw:         `{"conversation_id":"c3","status":"SUCCESS","response":"Here is the structured result:","structured_output":{"approved":true},"usage":{"input_tokens":15,"output_tokens":4}}`,
+			wantContent: `{"approved":true}`,
+			wantIn:      15,
+			wantOut:     4,
+		},
+		{
+			name:        "structured json array value",
+			raw:         `{"status":"SUCCESS","output":[{"id":1},{"id":2}],"usage":{"input_tokens":6,"output_tokens":2}}`,
+			wantContent: `[{"id":1},{"id":2}]`,
+			wantIn:      6,
+			wantOut:     2,
+		},
+		{
+			name:        "real agy --output-format json --json-schema envelope",
+			raw:         `{"conversation_id":"d5894eba-16ce-4b3b-9b6d-2cf00376e6d2","status":"SUCCESS","response":"{\"greeting\":\"hi\"}\n","duration_seconds":2.945567,"num_turns":1,"structured_output":{"greeting":"hi"},"json_schema":{"type":"object","properties":{"greeting":{"type":"string"}},"required":["greeting"],"additionalProperties":false},"usage":{"input_tokens":13493,"output_tokens":59,"thinking_tokens":42,"cache_read_tokens":0,"total_tokens":13552}}`,
+			wantContent: `{"greeting":"hi"}`,
+			wantIn:      13493,
+			wantOut:     59,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := agent.NewGeneric(agent.GenericConfig{
+				Name:         "structured-cli",
+				Binary:       "structured-cli",
+				OutputParser: "json",
+			}, agent.WithExec(func(_ context.Context, _ string, _ string, _ string, _ ...string) ([]byte, error) {
+				return []byte(tc.raw), nil
+			}))
+			if err != nil {
+				t.Fatalf("NewGeneric failed: %v", err)
+			}
+			resp, err := r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "hi"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if resp.Content != tc.wantContent {
+				t.Fatalf("resp.Content = %q, want %q", resp.Content, tc.wantContent)
+			}
+			if resp.Usage.InputTokens != tc.wantIn || resp.Usage.OutputTokens != tc.wantOut {
+				t.Fatalf("resp.Usage = %+v, want in=%d out=%d", resp.Usage, tc.wantIn, tc.wantOut)
+			}
+		})
+	}
+}
+
 func TestHealthCheckLookPath(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fake-agent")

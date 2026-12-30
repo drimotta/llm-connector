@@ -164,6 +164,16 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 				"{{schema_path}}": schemaPath,
 				"{{prompt}}":      req.Prompt,
 			}
+			// Use a single-pass replacer so prompt text containing literal
+			// placeholder tokens (such as {{model}}) is never double-expanded.
+			replacer := strings.NewReplacer(
+				"{{mode}}", repl["{{mode}}"],
+				"{{model}}", repl["{{model}}"],
+				"{{effort}}", repl["{{effort}}"],
+				"{{timeout}}", repl["{{timeout}}"],
+				"{{schema_path}}", repl["{{schema_path}}"],
+				"{{prompt}}", repl["{{prompt}}"],
+			)
 			args := make([]string, 0, len(cfg.ArgsTemplate))
 			for i := 0; i < len(cfg.ArgsTemplate); i++ {
 				tok := cfg.ArgsTemplate[i]
@@ -183,11 +193,7 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 					args = append(args, val)
 					continue
 				}
-				expanded := tok
-				for k, v := range repl {
-					expanded = strings.ReplaceAll(expanded, k, v)
-				}
-				args = append(args, expanded)
+				args = append(args, replacer.Replace(tok))
 			}
 			return bin, args
 		},

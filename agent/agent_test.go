@@ -236,6 +236,102 @@ func TestAgyAttachesPromptToPrintFlagAtEndAndDoesNotDoubleExpand(t *testing.T) {
 	}
 }
 
+func TestDefaultExecSeparatesStdoutAndStderr(t *testing.T) {
+	okRunner, err := agent.NewGeneric(agent.GenericConfig{
+		Name:         "sh-ok",
+		Binary:       "/bin/sh",
+		ArgsTemplate: []string{"-c", `printf 'warning: noisy stderr\n' >&2; printf '{"conversation_id":"abc","response":"clean","usage":{"input_tokens":12,"output_tokens":4}}\n'`},
+		OutputParser: "json",
+	})
+	if err != nil {
+		t.Fatalf("NewGeneric ok failed: %v", err)
+	}
+	resp, err := okRunner.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "ignored"})
+	if err != nil {
+		t.Fatalf("Run ok failed: %v", err)
+	}
+	if resp.Content != "clean" {
+		t.Fatalf("resp.Content = %q, want clean (raw=%q)", resp.Content, resp.Raw)
+	}
+	if strings.Contains(resp.Raw, "noisy stderr") {
+		t.Fatalf("expected stderr excluded from stdout on exit 0, got raw=%q", resp.Raw)
+	}
+	if resp.Usage.InputTokens != 12 || resp.Usage.OutputTokens != 4 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+
+	failRunner, err := agent.NewGeneric(agent.GenericConfig{
+		Name:         "sh-fail",
+		Binary:       "/bin/sh",
+		ArgsTemplate: []string{"-c", `printf 'partial stdout\n'; printf 'fatal stderr detail\n' >&2; exit 2`},
+		OutputParser: "json",
+	})
+	if err != nil {
+		t.Fatalf("NewGeneric fail failed: %v", err)
+	}
+	_, err = failRunner.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "ignored"})
+	if err == nil {
+		t.Fatal("expected error on exit 2")
+	}
+	if !strings.Contains(err.Error(), "fatal stderr detail") {
+		t.Fatalf("expected stderr in error output, got %v", err)
+	}
+}
+
+func TestJSONEnvelopeSkipsLeadingLogLines(t *testing.T) {
+	cases := []struct {
+		name        string
+		output      string
+		wantContent string
+		wantIn      int
+		wantOut     int
+	}{
+		{
+			name:        "single-line envelope after warning",
+			output:      "w1230 warning line\nanother log line\n{\"conversation_id\":\"1\",\"response\":\"extracted\",\"usage\":{\"input_tokens\":30,\"output_tokens\":10}}\n",
+			wantContent: "extracted",
+			wantIn:      30,
+			wantOut:     10,
+		},
+		{
+			name: "multi-line envelope after warning",
+			output: strings.Join([]string{
+				"w1230 warning line",
+				"{",
+				`  "conversation_id": "2",`,
+				`  "response": "multiline",`,
+				`  "usage": {"input_tokens": 5, "output_tokens": 7}`,
+				"}",
+			}, "\n"),
+			wantContent: "multiline",
+			wantIn:      5,
+			wantOut:     7,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := agent.NewGeneric(agent.GenericConfig{
+				Name:         "noisy",
+				Binary:       "noisy",
+				OutputParser: "json",
+			}, agent.WithExec(func(_ context.Context, _ string, _ string, _ string, _ ...string) ([]byte, error) {
+				return []byte(tc.output), nil
+			}))
+			if err != nil {
+				t.Fatalf("NewGeneric failed: %v", err)
+			}
+			resp, err := r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "hi"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if resp.Content != tc.wantContent || resp.Usage.InputTokens != tc.wantIn || resp.Usage.OutputTokens != tc.wantOut {
+				t.Fatalf("got content=%q usage=%+v, want %q (%d/%d)", resp.Content, resp.Usage, tc.wantContent, tc.wantIn, tc.wantOut)
+			}
+		})
+	}
+}
+
 func TestHealthCheckLookPath(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fake-agent")

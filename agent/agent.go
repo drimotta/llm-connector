@@ -308,17 +308,54 @@ func defaultExec(ctx context.Context, workdir, stdin string, extraEnv map[string
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	return buf.Bytes(), err
+	if err != nil {
+		// Include stderr on non-zero exit so CLI failure diagnostics stay intact,
+		// while keeping stdout clean on success so warning logs never corrupt JSON parsing.
+		var combined bytes.Buffer
+		if stdout.Len() > 0 {
+			combined.Write(stdout.Bytes())
+			if stderr.Len() > 0 {
+				combined.WriteByte('\n')
+			}
+		}
+		combined.Write(stderr.Bytes())
+		return combined.Bytes(), err
+	}
+	return stdout.Bytes(), nil
 }
 
 func parseJSONEnvelope(raw string) (string, meter.Usage) {
 	trimmed := strings.TrimSpace(raw)
-	var env map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+	env, ok := decodeJSONObject(trimmed)
+	if !ok {
+		// Some CLIs emit warning or status lines on stdout before the final JSON
+		// envelope; scan backwards for the last valid JSON object line first, then
+		// fall back to the outermost brace span for pretty-printed multi-line output.
+		lines := strings.Split(trimmed, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+				if parsed, valid := decodeJSONObject(line); valid {
+					env, ok = parsed, true
+					break
+				}
+			}
+		}
+	}
+	if !ok {
+		start := strings.IndexByte(trimmed, '{')
+		end := strings.LastIndexByte(trimmed, '}')
+		if start >= 0 && end > start {
+			if parsed, valid := decodeJSONObject(trimmed[start : end+1]); valid {
+				env, ok = parsed, true
+			}
+		}
+	}
+	if !ok {
 		return trimmed, meter.Usage{}
 	}
 	content := extractContent(env)
@@ -326,6 +363,14 @@ func parseJSONEnvelope(raw string) (string, meter.Usage) {
 		content = trimmed
 	}
 	return content, extractUsage(env)
+}
+
+func decodeJSONObject(s string) (map[string]any, bool) {
+	var env map[string]any
+	if err := json.Unmarshal([]byte(s), &env); err != nil || env == nil {
+		return nil, false
+	}
+	return env, true
 }
 
 func parseNDJSON(raw string) (string, meter.Usage) {

@@ -66,9 +66,38 @@ func (o *Ollama) Name() string    { return o.base.name }
 func (o *Ollama) Model() string   { return o.base.model }
 func (o *Ollama) LocalOnly() bool { return o.base.localOnly }
 
-// HealthCheck verifies the Ollama server responds on /api/tags.
+// HealthCheck verifies the Ollama server responds on /api/tags and has the
+// configured model pulled locally.
 func (o *Ollama) HealthCheck(ctx context.Context) error {
-	return o.base.getOK(ctx, o.base.endpoint+"/api/tags", nil)
+	var tags struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := o.base.getJSON(ctx, o.base.endpoint+"/api/tags", nil, &tags); err != nil {
+		return err
+	}
+	// Ollama responds HTTP 200 on /api/tags even when the configured model has not
+	// been pulled yet; verify presence here so doctor checks never report false OKs
+	// that immediately HTTP 404 on /api/chat.
+	for _, m := range tags.Models {
+		if ollamaModelMatches(o.base.model, m.Name) {
+			return nil
+		}
+	}
+	return fmt.Errorf("ollama model %q not found in /api/tags (run `ollama pull %s`)", o.base.model, o.base.model)
+}
+
+func ollamaModelMatches(configured, candidate string) bool {
+	want := strings.TrimSpace(configured)
+	got := strings.TrimSpace(candidate)
+	if strings.EqualFold(want, got) {
+		return true
+	}
+	if !strings.Contains(want, ":") && strings.EqualFold(want+":latest", got) {
+		return true
+	}
+	return false
 }
 
 // Chat sends a non-streaming /api/chat request to Ollama, emitting a
@@ -83,16 +112,27 @@ func (o *Ollama) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, 
 	}()
 
 	msgs := make([]map[string]any, 0, len(req.Messages))
+	callNames := make(map[string]string)
 	for _, m := range req.Messages {
 		om := map[string]any{"role": string(m.Role), "content": m.Content}
 		if len(m.ToolCalls) > 0 {
 			tcs := make([]map[string]any, 0, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
+				if tc.ID != "" && tc.Name != "" {
+					callNames[tc.ID] = tc.Name
+				}
 				tcs = append(tcs, map[string]any{
 					"function": map[string]any{"name": tc.Name, "arguments": tc.Arguments},
 				})
 			}
 			om["tool_calls"] = tcs
+		}
+		if m.Role == RoleTool {
+			// Ollama correlates tool results by tool_name rather than tool_call_id;
+			// resolve from prior assistant ToolCalls when callers only populated ToolCallID.
+			if toolName := firstNonEmpty(m.ToolName, callNames[m.ToolCallID]); toolName != "" {
+				om["tool_name"] = toolName
+			}
 		}
 		msgs = append(msgs, om)
 	}
@@ -171,9 +211,11 @@ func (o *Ollama) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, 
 			OutputTokens: parsed.EvalCount,
 		}.Normalize(),
 	}
-	for i, tc := range parsed.Message.ToolCalls {
+	for _, tc := range parsed.Message.ToolCalls {
+		// Assign UUID v7 call IDs because Ollama's /api/chat response omits per-call
+		// identifiers and positional IDs ("call-1") collide across multi-turn loops.
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
-			ID:        fmt.Sprintf("call-%d", i+1),
+			ID:        meter.NewCallID(),
 			Name:      tc.Function.Name,
 			Arguments: tc.Function.Arguments,
 		})

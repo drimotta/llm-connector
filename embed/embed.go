@@ -182,6 +182,10 @@ func (b baseEmbedder) postJSON(ctx context.Context, url string, headers map[stri
 }
 
 func (b baseEmbedder) getOK(ctx context.Context, url string, headers map[string]string) error {
+	return b.getJSON(ctx, url, headers, nil)
+}
+
+func (b baseEmbedder) getJSON(ctx context.Context, url string, headers map[string]string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("build health request: %w", err)
@@ -194,10 +198,21 @@ func (b baseEmbedder) getOK(ctx context.Context, url string, headers map[string]
 		return fmt.Errorf("%s", meter.SanitizeError(err, b.apiKey))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if readErr != nil {
+		return fmt.Errorf("read health response: %w", readErr)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if len(body) > 4096 {
+			body = body[:4096]
+		}
 		msg := meter.SanitizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), b.apiKey)
 		return fmt.Errorf("%s", msg)
+	}
+	if dst != nil {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("decode health response: %w", err)
+		}
 	}
 	return nil
 }
@@ -229,9 +244,25 @@ func NewOllama(cfg Config) (*Ollama, error) {
 	return &Ollama{baseEmbedder: base}, nil
 }
 
-// HealthCheck verifies Ollama responds on /api/tags.
+// HealthCheck verifies Ollama responds on /api/tags and has the configured
+// embedding model pulled locally.
 func (o *Ollama) HealthCheck(ctx context.Context) error {
-	return o.getOK(ctx, o.endpoint+"/api/tags", nil)
+	var tags struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := o.getJSON(ctx, o.endpoint+"/api/tags", nil, &tags); err != nil {
+		return err
+	}
+	want := strings.TrimSpace(o.model)
+	for _, m := range tags.Models {
+		got := strings.TrimSpace(m.Name)
+		if strings.EqualFold(want, got) || (!strings.Contains(want, ":") && strings.EqualFold(want+":latest", got)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("ollama embed model %q not found in /api/tags (run `ollama pull %s`)", o.model, o.model)
 }
 
 // Embed requests dense vectors in batches from Ollama's /api/embed endpoint.

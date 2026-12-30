@@ -90,6 +90,10 @@ func (b baseClient) postJSON(ctx context.Context, targetURL string, headers map[
 }
 
 func (b baseClient) getOK(ctx context.Context, targetURL string, headers map[string]string) error {
+	return b.getJSON(ctx, targetURL, headers, nil)
+}
+
+func (b baseClient) getJSON(ctx context.Context, targetURL string, headers map[string]string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return fmt.Errorf("build health request: %w", err)
@@ -102,10 +106,21 @@ func (b baseClient) getOK(ctx context.Context, targetURL string, headers map[str
 		return fmt.Errorf("%s", meter.SanitizeError(err, b.apiKey))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if readErr != nil {
+		return fmt.Errorf("read health response: %w", readErr)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if len(body) > 4096 {
+			body = body[:4096]
+		}
 		msg := meter.SanitizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), b.apiKey)
 		return fmt.Errorf("%s", msg)
+	}
+	if dst != nil {
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("decode health response: %w", err)
+		}
 	}
 	return nil
 }

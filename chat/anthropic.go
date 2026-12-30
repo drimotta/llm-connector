@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,7 +11,10 @@ import (
 	"softwares.drimotta.dev/llm-connector/meter"
 )
 
-const defaultAnthropicEndpoint = "https://api.anthropic.com"
+const (
+	defaultAnthropicEndpoint = "https://api.anthropic.com"
+	anthropicStructuredTool  = "__structured_output"
+)
 
 // AnthropicConfig configures an Anthropic Messages API adapter.
 type AnthropicConfig struct {
@@ -118,18 +122,36 @@ func (a *Anthropic) Chat(ctx context.Context, req ChatRequest) (resp ChatRespons
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
 	}
+	if req.JSONMode && len(req.JSONSchema) == 0 {
+		sysParts = append(sysParts, "Respond ONLY with a valid JSON value and no surrounding prose or markdown code fences.")
+	}
 	if len(sysParts) > 0 {
 		payload["system"] = strings.Join(sysParts, "\n\n")
 	}
-	if len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, td := range req.Tools {
-			tools = append(tools, map[string]any{
-				"name":         td.Name,
-				"description":  td.Description,
-				"input_schema": td.Parameters,
-			})
+	var tools []map[string]any
+	for _, td := range req.Tools {
+		tools = append(tools, map[string]any{
+			"name":         td.Name,
+			"description":  td.Description,
+			"input_schema": td.Parameters,
+		})
+	}
+	if len(req.JSONSchema) > 0 {
+		// Anthropic enforces JSON Schema conformance via tool input schemas; bind a
+		// synthetic output tool and force tool_choice when no interactive tools are active.
+		tools = append(tools, map[string]any{
+			"name":         anthropicStructuredTool,
+			"description":  "Emit the final structured response matching the required JSON schema.",
+			"input_schema": req.JSONSchema,
+		})
+		if len(req.Tools) == 0 {
+			payload["tool_choice"] = map[string]any{
+				"type": "tool",
+				"name": anthropicStructuredTool,
+			}
 		}
+	}
+	if len(tools) > 0 {
 		payload["tools"] = tools
 	}
 
@@ -170,6 +192,13 @@ func (a *Anthropic) Chat(ctx context.Context, req ChatRequest) (resp ChatRespons
 		case "text":
 			text.WriteString(blk.Text)
 		case "tool_use":
+			if len(req.JSONSchema) > 0 && blk.Name == anthropicStructuredTool {
+				if rawJSON, marshalErr := json.Marshal(blk.Input); marshalErr == nil {
+					text.Reset()
+					text.Write(rawJSON)
+				}
+				continue
+			}
 			out.ToolCalls = append(out.ToolCalls, ToolCall{ID: blk.ID, Name: blk.Name, Arguments: blk.Input})
 		}
 	}

@@ -61,7 +61,7 @@ type PromptRequest struct {
 	JSONMode     bool
 	JSONSchema   map[string]any
 	MaxTokens    int
-	Temperature  float64
+	Temperature  *float64
 	Seed         *int
 }
 
@@ -92,12 +92,11 @@ func Complete(ctx context.Context, p Provider, req PromptRequest) (ChatResponse,
 		msgs = append(msgs, Message{Role: RoleSystem, Content: req.SystemPrompt})
 	}
 	msgs = append(msgs, Message{Role: RoleUser, Content: req.UserPrompt})
-	temp := req.Temperature
 	return p.Chat(ctx, ChatRequest{
 		Messages:    msgs,
 		JSONMode:    req.JSONMode,
 		JSONSchema:  req.JSONSchema,
-		Temperature: &temp,
+		Temperature: req.Temperature,
 		MaxTokens:   req.MaxTokens,
 		Seed:        req.Seed,
 	})

@@ -34,7 +34,7 @@ func TestOllamaChatHealthAndMeter(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/tags":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"models":[]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen2.5-coder:14b"}]}`))
 		case "/api/chat":
 			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 				t.Errorf("decode body: %v", err)
@@ -309,11 +309,12 @@ func TestOpenAICompatNormalizationAndCompleteHelper(t *testing.T) {
 		t.Fatalf("health path = %q, want /v1/models", gotPath)
 	}
 
+	temp := 0.1
 	resp, err := chat.Complete(context.Background(), p, chat.PromptRequest{
 		SystemPrompt: "json only",
 		UserPrompt:   "ping",
 		JSONMode:     true,
-		Temperature:  0.1,
+		Temperature:  &temp,
 		MaxTokens:    128,
 	})
 	if err != nil {
@@ -330,5 +331,278 @@ func TestOpenAICompatNormalizationAndCompleteHelper(t *testing.T) {
 	}
 	if mm.Snapshot().Total.Calls != 1 {
 		t.Fatalf("expected 1 metered call")
+	}
+}
+
+func TestOllamaHealthCheckVerifiesConfiguredModel(t *testing.T) {
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":[{"name":"qwen3-coder:30b"},{"name":"llama3.2:latest"}]}`))
+	})
+
+	exact, err := chat.NewOllama(chat.OllamaConfig{
+		Name:       "exact",
+		Model:      "qwen3-coder:30b",
+		HTTPClient: hc,
+		LocalOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewOllama exact: %v", err)
+	}
+	if err := exact.HealthCheck(context.Background()); err != nil {
+		t.Fatalf("expected exact model match to pass HealthCheck, got %v", err)
+	}
+
+	implicitLatest, err := chat.NewOllama(chat.OllamaConfig{
+		Name:       "latest",
+		Model:      "llama3.2",
+		HTTPClient: hc,
+		LocalOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewOllama latest: %v", err)
+	}
+	if err := implicitLatest.HealthCheck(context.Background()); err != nil {
+		t.Fatalf("expected implicit :latest match to pass HealthCheck, got %v", err)
+	}
+
+	missing, err := chat.NewOllama(chat.OllamaConfig{
+		Name:       "missing",
+		Model:      "qwen2.5-coder:14b",
+		HTTPClient: hc,
+		LocalOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewOllama missing: %v", err)
+	}
+	err = missing.HealthCheck(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "qwen2.5-coder:14b") {
+		t.Fatalf("expected missing model error mentioning qwen2.5-coder:14b, got %v", err)
+	}
+}
+
+func TestOllamaChatForwardsToolNameAndUniqueCallIDs(t *testing.T) {
+	var seenBodies []map[string]any
+	turn := 0
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		seenBodies = append(seenBodies, body)
+		turn++
+		_, _ = w.Write([]byte(`{
+			"model": "qwen3-coder:30b",
+			"message": {
+				"role": "assistant",
+				"content": "",
+				"tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "main.go"}}}]
+			},
+			"prompt_eval_count": 10,
+			"eval_count": 5
+		}`))
+	})
+
+	p, err := chat.NewOllama(chat.OllamaConfig{
+		Model:      "qwen3-coder:30b",
+		LocalOnly:  true,
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewOllama: %v", err)
+	}
+
+	resp1, err := p.Chat(context.Background(), chat.ChatRequest{
+		Messages: []chat.Message{{Role: chat.RoleUser, Content: "inspect main.go"}},
+	})
+	if err != nil {
+		t.Fatalf("turn 1 Chat: %v", err)
+	}
+	if len(resp1.ToolCalls) != 1 || resp1.ToolCalls[0].ID == "" {
+		t.Fatalf("expected 1 tool call with ID, got %+v", resp1.ToolCalls)
+	}
+
+	// Second turn omits ToolName on RoleTool and relies on ToolCallID resolution
+	// (while also testing explicit ToolName when supplied).
+	resp2, err := p.Chat(context.Background(), chat.ChatRequest{
+		Messages: []chat.Message{
+			{Role: chat.RoleUser, Content: "inspect main.go"},
+			{Role: chat.RoleAssistant, ToolCalls: resp1.ToolCalls},
+			{Role: chat.RoleTool, ToolCallID: resp1.ToolCalls[0].ID, Content: "package main"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("turn 2 Chat: %v", err)
+	}
+	if len(resp2.ToolCalls) != 1 || resp2.ToolCalls[0].ID == resp1.ToolCalls[0].ID {
+		t.Fatalf("expected distinct tool call IDs across turns, got %q and %q", resp1.ToolCalls[0].ID, resp2.ToolCalls[0].ID)
+	}
+
+	msgs, _ := seenBodies[1]["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages in turn 2 payload, got %d", len(msgs))
+	}
+	toolMsg, _ := msgs[2].(map[string]any)
+	if toolMsg["tool_name"] != "read_file" {
+		t.Fatalf("expected RoleTool message to carry tool_name=read_file, got %+v", toolMsg)
+	}
+}
+
+func TestCompleteOmitsTemperatureWhenNil(t *testing.T) {
+	var gotBody map[string]any
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"model":"gpt-4.1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	})
+	p, err := chat.NewOpenAICompat(chat.OpenAICompatConfig{
+		Model:      "gpt-4.1",
+		Endpoint:   "https://openai.test/v1",
+		APIKey:     "sk-test",
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompat: %v", err)
+	}
+	if _, err := chat.Complete(context.Background(), p, chat.PromptRequest{
+		UserPrompt: "hello",
+	}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if _, exists := gotBody["temperature"]; exists {
+		t.Fatalf("expected temperature omitted when PromptRequest.Temperature is nil, got %#v", gotBody["temperature"])
+	}
+}
+
+func TestAnthropicChatStructuredOutputAndJSONMode(t *testing.T) {
+	var gotBody map[string]any
+	mode := "schema"
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		gotBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		if mode == "schema" {
+			_, _ = w.Write([]byte(`{
+				"model": "claude-sonnet-4-20250514",
+				"content": [
+					{"type": "tool_use", "id": "tu_struct", "name": "__structured_output", "input": {"verdict": "APPROVE", "score": 5}}
+				],
+				"usage": {"input_tokens": 25, "output_tokens": 12}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"model": "claude-sonnet-4-20250514",
+			"content": [{"type": "text", "text": "{\"ok\":true}"}],
+			"usage": {"input_tokens": 15, "output_tokens": 6}
+		}`))
+	})
+
+	p, err := chat.NewAnthropic(chat.AnthropicConfig{
+		Model:      "claude-sonnet-4-20250514",
+		Endpoint:   "https://anthropic.test",
+		APIKey:     "sk-ant-test",
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewAnthropic: %v", err)
+	}
+
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"verdict": map[string]any{"type": "string"},
+			"score":   map[string]any{"type": "integer"},
+		},
+		"required": []string{"verdict", "score"},
+	}
+	resp, err := p.Chat(context.Background(), chat.ChatRequest{
+		Messages:   []chat.Message{{Role: chat.RoleUser, Content: "review"}},
+		JSONSchema: schema,
+	})
+	if err != nil {
+		t.Fatalf("Anthropic JSONSchema Chat: %v", err)
+	}
+	if len(resp.ToolCalls) != 0 {
+		t.Fatalf("expected synthetic structured-output tool call hidden from ToolCalls, got %+v", resp.ToolCalls)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(resp.Content), &decoded); err != nil || decoded["verdict"] != "APPROVE" {
+		t.Fatalf("expected structured JSON in Content, got %q (err=%v)", resp.Content, err)
+	}
+	tcChoice, _ := gotBody["tool_choice"].(map[string]any)
+	if tcChoice["type"] != "tool" || tcChoice["name"] != "__structured_output" {
+		t.Fatalf("expected forced tool_choice on __structured_output, got %#v", gotBody["tool_choice"])
+	}
+
+	mode = "json_mode"
+	if _, err := p.Chat(context.Background(), chat.ChatRequest{
+		Messages: []chat.Message{{Role: chat.RoleUser, Content: "emit json"}},
+		JSONMode: true,
+	}); err != nil {
+		t.Fatalf("Anthropic JSONMode Chat: %v", err)
+	}
+	sysText, _ := gotBody["system"].(string)
+	if !strings.Contains(strings.ToLower(sysText), "json") {
+		t.Fatalf("expected JSON-only system instruction in JSONMode, got %q", sysText)
+	}
+}
+
+func TestGeminiChatSanitizesUnsupportedSchemaKeywords(t *testing.T) {
+	var gotBody map[string]any
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"verdict\":\"APPROVE\"}"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`))
+	})
+	p, err := chat.NewGemini(chat.GeminiConfig{
+		Model:      "gemini-2.5-pro",
+		Endpoint:   "https://gemini.test",
+		APIKey:     "gem-key",
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewGemini: %v", err)
+	}
+
+	callerSchema := map[string]any{
+		"$schema":              "https://json-schema.org/draft/2020-12/schema",
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"nested": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"verdict": map[string]any{"type": "string"},
+				},
+			},
+			"items_list": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+				},
+			},
+		},
+	}
+
+	if _, err := p.Chat(context.Background(), chat.ChatRequest{
+		Messages:   []chat.Message{{Role: chat.RoleUser, Content: "hi"}},
+		JSONSchema: callerSchema,
+	}); err != nil {
+		t.Fatalf("Gemini Chat: %v", err)
+	}
+
+	// Caller map must not be mutated.
+	if _, ok := callerSchema["additionalProperties"]; !ok {
+		t.Fatal("caller JSONSchema map was mutated in place")
+	}
+
+	genCfg, _ := gotBody["generationConfig"].(map[string]any)
+	wireSchema, _ := genCfg["responseSchema"].(map[string]any)
+	rawWire, _ := json.Marshal(wireSchema)
+	if strings.Contains(string(rawWire), "additionalProperties") || strings.Contains(string(rawWire), "$schema") {
+		t.Fatalf("expected unsupported Gemini schema keywords stripped, got %s", string(rawWire))
 	}
 }

@@ -148,7 +148,10 @@ func (g *Gemini) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, 
 		genCfg["responseMimeType"] = "application/json"
 	}
 	if len(req.JSONSchema) > 0 {
-		genCfg["responseSchema"] = req.JSONSchema
+		// Strip JSON Schema keywords unsupported by Gemini's OpenAPI-subset
+		// responseSchema (such as additionalProperties and $schema) on a deep copy
+		// so strict schemas shared with Ollama/Anthropic/OpenAI do not HTTP 400.
+		genCfg["responseSchema"] = sanitizeGeminiSchema(req.JSONSchema)
 	}
 	if len(genCfg) > 0 {
 		payload["generationConfig"] = genCfg
@@ -187,13 +190,13 @@ func (g *Gemini) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, 
 		}.Normalize(),
 	}
 	if len(parsed.Candidates) > 0 {
-		for i, part := range parsed.Candidates[0].Content.Parts {
+		for _, part := range parsed.Candidates[0].Content.Parts {
 			if part.Text != "" {
 				text.WriteString(part.Text)
 			}
 			if part.FunctionCall != nil {
 				out.ToolCalls = append(out.ToolCalls, ToolCall{
-					ID:        fmt.Sprintf("call-%d", i+1),
+					ID:        meter.NewCallID(),
 					Name:      part.FunctionCall.Name,
 					Arguments: part.FunctionCall.Args,
 				})
@@ -202,4 +205,40 @@ func (g *Gemini) Chat(ctx context.Context, req ChatRequest) (resp ChatResponse, 
 	}
 	out.Content = text.String()
 	return out, nil
+}
+
+func sanitizeGeminiSchema(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "$schema", "$id", "additionalProperties", "default", "examples":
+			continue
+		}
+		out[k] = sanitizeGeminiSchemaValue(v)
+	}
+	return out
+}
+
+func sanitizeGeminiSchemaValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return sanitizeGeminiSchema(typed)
+	case []any:
+		cp := make([]any, len(typed))
+		for i, elem := range typed {
+			cp[i] = sanitizeGeminiSchemaValue(elem)
+		}
+		return cp
+	case []map[string]any:
+		cp := make([]map[string]any, len(typed))
+		for i, elem := range typed {
+			cp[i] = sanitizeGeminiSchema(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }

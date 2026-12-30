@@ -34,7 +34,7 @@ func TestOllamaEmbedBatchClampAndMeter(t *testing.T) {
 	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/tags" {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"models":[]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"nomic-embed-text:latest"}]}`))
 			return
 		}
 		calls++
@@ -211,5 +211,23 @@ func TestOllamaEmbedRejectsNonLoopbackWhenLocalOnly(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected loopback validation error")
+	}
+}
+
+func TestOllamaEmbedHealthCheckVerifiesConfiguredModel(t *testing.T) {
+	hc := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"nomic-embed-text:latest"}]}`))
+	})
+	missing, err := embed.NewOllama(embed.Config{
+		Model:      "mxbai-embed-large",
+		Dimensions: 1024,
+		LocalOnly:  true,
+		HTTPClient: hc,
+	})
+	if err != nil {
+		t.Fatalf("NewOllama: %v", err)
+	}
+	if err := missing.HealthCheck(context.Background()); err == nil || !strings.Contains(err.Error(), "mxbai-embed-large") {
+		t.Fatalf("expected missing embed model error, got %v", err)
 	}
 }

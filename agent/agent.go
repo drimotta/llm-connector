@@ -1,0 +1,395 @@
+// Package agent executes external coding-agent CLIs (such as agy, Claude Code,
+// Codex, OpenCode, or custom local wrapper scripts) with placeholder expansion,
+// temporary JSON schema lifecycle management, output parsing, and native
+// meter.CallEvent auditing.
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"softwares.drimotta.dev/llm-connector/meter"
+)
+
+// Mode selects read-only planning/review versus file-editing execution.
+type Mode string
+
+const (
+	ModePlan Mode = "plan"
+	ModeEdit Mode = "edit"
+)
+
+// Request describes a single external CLI invocation.
+type Request struct {
+	Workdir    string
+	Mode       Mode
+	Prompt     string
+	JSONSchema map[string]any
+}
+
+// Response captures parsed output, token usage, timing, and the UUID v7 CallID
+// correlating to the emitted meter.CallEvent.
+type Response struct {
+	CallID   string
+	Content  string
+	Usage    meter.Usage
+	Duration time.Duration
+	Raw      string
+}
+
+// ExecFunc executes a subprocess in workdir with optional stdin and returns
+// combined stdout/stderr output.
+type ExecFunc func(ctx context.Context, workdir, stdin, name string, args ...string) ([]byte, error)
+
+// Option customizes a Runner.
+type Option func(*Runner)
+
+// WithExec overrides subprocess execution for deterministic unit tests.
+func WithExec(fn ExecFunc) Option {
+	return func(r *Runner) {
+		if fn != nil {
+			r.execFn = fn
+		}
+	}
+}
+
+// WithObserver attaches or overrides the meter.Observer on a Runner.
+func WithObserver(obs meter.Observer) Option {
+	return func(r *Runner) {
+		if obs != nil {
+			r.observer = obs
+		}
+	}
+}
+
+// GenericConfig declaratively configures any external coding-agent CLI.
+type GenericConfig struct {
+	Name         string
+	Kind         string
+	Binary       string
+	ArgsTemplate []string
+	PlanModeArg  string
+	EditModeArg  string
+	Model        string
+	Effort       string
+	OutputParser string // "json" (default), "ndjson", or "text"
+	StdinMode    bool   // true writes prompt to stdin; false expands {{prompt}}
+	LocalOnly    bool
+	Timeout      time.Duration
+	Env          map[string]string
+	Observer     meter.Observer
+}
+
+// Runner invokes a configured external coding-agent CLI and emits audit events.
+type Runner struct {
+	name      string
+	kind      string
+	binary    string
+	model     string
+	localOnly bool
+	timeout   time.Duration
+	parser    string
+	stdinMode bool
+	observer  meter.Observer
+	execFn    ExecFunc
+	buildArgs func(req Request, schemaPath string) (string, []string)
+}
+
+// NewGeneric constructs a config-driven external CLI runner.
+func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
+	bin := strings.TrimSpace(cfg.Binary)
+	if bin == "" {
+		return nil, fmt.Errorf("agent runner requires a binary name or path")
+	}
+	name := strings.TrimSpace(cfg.Name)
+	if name == "" {
+		name = filepath.Base(bin)
+	}
+	kind := strings.TrimSpace(cfg.Kind)
+	if kind == "" {
+		kind = "extcli"
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	parser := strings.ToLower(strings.TrimSpace(cfg.OutputParser))
+	if parser == "" {
+		parser = "json"
+	}
+	switch parser {
+	case "json", "ndjson", "text":
+	default:
+		return nil, fmt.Errorf("agent %q unsupported output_parser %q (use json, ndjson, or text)", name, parser)
+	}
+	planMode := cfg.PlanModeArg
+	if planMode == "" {
+		planMode = "plan"
+	}
+	editMode := cfg.EditModeArg
+	if editMode == "" {
+		editMode = "accept-edits"
+	}
+
+	r := &Runner{
+		name:      name,
+		kind:      kind,
+		binary:    bin,
+		model:     strings.TrimSpace(cfg.Model),
+		localOnly: cfg.LocalOnly,
+		timeout:   timeout,
+		parser:    parser,
+		stdinMode: cfg.StdinMode,
+		observer:  cfg.Observer,
+		execFn: func(ctx context.Context, workdir, stdin, name string, args ...string) ([]byte, error) {
+			return defaultExec(ctx, workdir, stdin, cfg.Env, name, args...)
+		},
+		buildArgs: func(req Request, schemaPath string) (string, []string) {
+			modeVal := planMode
+			if req.Mode == ModeEdit {
+				modeVal = editMode
+			}
+			repl := map[string]string{
+				"{{mode}}":        modeVal,
+				"{{model}}":       strings.TrimSpace(cfg.Model),
+				"{{effort}}":      strings.TrimSpace(cfg.Effort),
+				"{{timeout}}":     timeout.String(),
+				"{{schema_path}}": schemaPath,
+				"{{prompt}}":      req.Prompt,
+			}
+			args := make([]string, 0, len(cfg.ArgsTemplate))
+			for i := 0; i < len(cfg.ArgsTemplate); i++ {
+				tok := cfg.ArgsTemplate[i]
+				// Omit optional flag+value pairs when the placeholder expands empty
+				// so CLIs do not receive dangling flags like `--model ""`.
+				if strings.HasPrefix(tok, "-") && i+1 < len(cfg.ArgsTemplate) {
+					next := cfg.ArgsTemplate[i+1]
+					if val, isPh := repl[next]; isPh && val == "" {
+						i++
+						continue
+					}
+				}
+				if val, isPh := repl[tok]; isPh {
+					if val == "" {
+						continue
+					}
+					args = append(args, val)
+					continue
+				}
+				expanded := tok
+				for k, v := range repl {
+					expanded = strings.ReplaceAll(expanded, k, v)
+				}
+				args = append(args, expanded)
+			}
+			return bin, args
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r, nil
+}
+
+func (r *Runner) Name() string    { return r.name }
+func (r *Runner) LocalOnly() bool { return r.localOnly }
+
+// HealthCheck verifies the configured CLI binary exists on PATH (or at its
+// explicit filesystem path).
+func (r *Runner) HealthCheck(_ context.Context) error {
+	if _, err := exec.LookPath(r.binary); err != nil {
+		return fmt.Errorf("agent %q binary %q not found: %w", r.name, r.binary, err)
+	}
+	return nil
+}
+
+// Run executes the configured external CLI and emits a meter.CallEvent on both
+// success and failure.
+func (r *Runner) Run(ctx context.Context, req Request) (resp Response, err error) {
+	callID := meter.NewCallID()
+	started := time.Now().UTC()
+	mode := req.Mode
+	if mode == "" {
+		mode = ModePlan
+	}
+	defer func() {
+		resp.CallID = callID
+		resp.Duration = time.Since(started)
+		meter.Emit(ctx, r.observer, meter.CallEvent{
+			ID:        callID,
+			Operation: meter.OpAgent,
+			Provider:  r.name,
+			Kind:      r.kind,
+			Model:     r.model,
+			LocalOnly: r.localOnly,
+			StartedAt: started,
+			Duration:  resp.Duration,
+			Usage:     resp.Usage,
+			Mode:      string(mode),
+			Workdir:   req.Workdir,
+			Error:     meter.SanitizeError(err),
+		})
+	}()
+
+	runCtx := ctx
+	if r.timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, r.timeout)
+		defer cancel()
+	}
+
+	var schemaPath string
+	if len(req.JSONSchema) > 0 {
+		tmpDir, tmpErr := os.MkdirTemp("", "llm-connector-schema-*")
+		if tmpErr != nil {
+			return Response{}, fmt.Errorf("create schema temp dir: %w", tmpErr)
+		}
+		defer os.RemoveAll(tmpDir)
+		schemaPath = filepath.Join(tmpDir, "schema.json")
+		rawSchema, marshalErr := json.Marshal(req.JSONSchema)
+		if marshalErr != nil {
+			return Response{}, fmt.Errorf("marshal json schema: %w", marshalErr)
+		}
+		if writeErr := os.WriteFile(schemaPath, rawSchema, 0o600); writeErr != nil {
+			return Response{}, fmt.Errorf("write json schema: %w", writeErr)
+		}
+	}
+
+	bin, args := r.buildArgs(req, schemaPath)
+	stdin := ""
+	if r.stdinMode {
+		stdin = req.Prompt
+	}
+	rawOut, execErr := r.execFn(runCtx, req.Workdir, stdin, bin, args...)
+	rawStr := string(rawOut)
+	if execErr != nil {
+		return Response{Raw: rawStr}, fmt.Errorf("agent %s failed: %w: %s", r.name, execErr, strings.TrimSpace(rawStr))
+	}
+
+	switch r.parser {
+	case "text":
+		return Response{Content: strings.TrimSpace(rawStr), Raw: rawStr}, nil
+	case "ndjson":
+		content, usage := parseNDJSON(rawStr)
+		return Response{Content: content, Usage: usage.Normalize(), Raw: rawStr}, nil
+	default:
+		content, usage := parseJSONEnvelope(rawStr)
+		return Response{Content: content, Usage: usage.Normalize(), Raw: rawStr}, nil
+	}
+}
+
+func defaultExec(ctx context.Context, workdir, stdin string, extraEnv map[string]string, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if workdir != "" {
+		cmd.Dir = workdir
+	}
+	if len(extraEnv) > 0 {
+		env := os.Environ()
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return buf.Bytes(), err
+}
+
+func parseJSONEnvelope(raw string) (string, meter.Usage) {
+	trimmed := strings.TrimSpace(raw)
+	var env map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+		return trimmed, meter.Usage{}
+	}
+	content := extractContent(env)
+	if content == "" {
+		content = trimmed
+	}
+	return content, extractUsage(env)
+}
+
+func parseNDJSON(raw string) (string, meter.Usage) {
+	var lastText string
+	var total meter.Usage
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if text := extractContent(ev); text != "" {
+			lastText = text
+		}
+		if item, ok := ev["item"].(map[string]any); ok {
+			if text, ok := item["text"].(string); ok && text != "" {
+				lastText = text
+			}
+		}
+		if part, ok := ev["part"].(map[string]any); ok {
+			if text, ok := part["text"].(string); ok && text != "" {
+				lastText = text
+			}
+			total = total.Add(extractUsage(part))
+		}
+		total = total.Add(extractUsage(ev))
+	}
+	if lastText == "" {
+		lastText = strings.TrimSpace(raw)
+	}
+	return lastText, total
+}
+
+func extractContent(m map[string]any) string {
+	for _, key := range []string{"result", "response", "content", "output", "text"} {
+		if v, ok := m[key].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractUsage(m map[string]any) meter.Usage {
+	var u meter.Usage
+	if raw, ok := m["usage"].(map[string]any); ok {
+		u.InputTokens = intField(raw, "input_tokens", "prompt_tokens")
+		u.OutputTokens = intField(raw, "output_tokens", "completion_tokens")
+		u.CachedInputTokens = intField(raw, "cache_read_input_tokens", "cached_input_tokens")
+		u.TotalTokens = intField(raw, "total_tokens")
+		return u.Normalize()
+	}
+	if raw, ok := m["tokens"].(map[string]any); ok {
+		u.InputTokens = intField(raw, "input", "input_tokens")
+		u.OutputTokens = intField(raw, "output", "output_tokens")
+		if cache, ok := raw["cache"].(map[string]any); ok {
+			u.CachedInputTokens = intField(cache, "read")
+		}
+		return u.Normalize()
+	}
+	return u
+}
+
+func intField(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		if v, ok := m[k].(float64); ok && v > 0 {
+			return int(v)
+		}
+	}
+	return 0
+}

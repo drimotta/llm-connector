@@ -2,8 +2,10 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -150,16 +152,25 @@ func TestPresetsBuildExpectedFlags(t *testing.T) {
 			},
 			mode:      agent.ModePlan,
 			wantBin:   "agy",
-			wantFlags: []string{"--output-format", "json", "--mode", "plan", "--model", "gemini-2.5-pro", "--effort", "high", "--print=go!"},
+			wantFlags: []string{"--output-format", "json", "--sandbox", "--disable-slash-commands", "--model", "gemini-2.5-pro", "--effort", "high", "--print=go!"},
+		},
+		{
+			name: "agy edit",
+			build: func(opt agent.Option) (*agent.Runner, error) {
+				return agent.NewAgy(agent.PresetConfig{Model: "gemini-2.5-pro"}, opt)
+			},
+			mode:      agent.ModeEdit,
+			wantBin:   "agy",
+			wantFlags: []string{"--output-format", "json", "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions", "--model", "gemini-2.5-pro", "--print=go!"},
 		},
 		{
 			name: "claude-code edit",
 			build: func(opt agent.Option) (*agent.Runner, error) {
-				return agent.NewClaudeCode(agent.PresetConfig{Model: "sonnet"}, opt)
+				return agent.NewClaudeCode(agent.PresetConfig{Model: "sonnet", Effort: "high"}, opt)
 			},
 			mode:      agent.ModeEdit,
 			wantBin:   "claude",
-			wantFlags: []string{"-p", "--permission-mode", "acceptEdits", "--model", "sonnet"},
+			wantFlags: []string{"-p", "--disable-slash-commands", "--permission-mode", "acceptEdits", "--model", "sonnet", "--effort", "high"},
 		},
 		{
 			name: "codex edit",
@@ -177,7 +188,7 @@ func TestPresetsBuildExpectedFlags(t *testing.T) {
 			},
 			mode:      agent.ModePlan,
 			wantBin:   "opencode",
-			wantFlags: []string{"run", "--format", "json", "--model", "anthropic/claude-sonnet-4", "go!"},
+			wantFlags: []string{"run", "--format", "json", "--agent", "plan", "--model", "anthropic/claude-sonnet-4", "go!"},
 		},
 	}
 
@@ -423,5 +434,152 @@ func TestHealthCheckLookPath(t *testing.T) {
 	}
 	if err := missingRunner.HealthCheck(context.Background()); err == nil {
 		t.Fatal("expected HealthCheck error for missing binary")
+	}
+}
+
+func TestAgentModelAccessorAndEnvelopeErrorOnExitZero(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "agy non-SUCCESS status envelope",
+			raw:  `{"conversation_id":"c-err","status":"ERROR","response":"quota exhausted","usage":{"input_tokens":10,"output_tokens":0}}`,
+			want: "quota exhausted",
+		},
+		{
+			name: "claude is_error true envelope",
+			raw:  `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 overloaded","usage":{"input_tokens":5,"output_tokens":0}}`,
+			want: "529 overloaded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []meter.CallEvent
+			r, err := agent.NewAgy(agent.PresetConfig{
+				Name:  "agy-nav",
+				Model: "gemini-2.5-pro",
+				Observer: meter.ObserverFunc(func(_ context.Context, ev meter.CallEvent) {
+					events = append(events, ev)
+				}),
+			}, agent.WithExec(func(_ context.Context, _ string, _ string, _ string, _ ...string) ([]byte, error) {
+				return []byte(tc.raw), nil
+			}))
+			if err != nil {
+				t.Fatalf("NewAgy: %v", err)
+			}
+			if r.Model() != "gemini-2.5-pro" {
+				t.Fatalf("Model() = %q, want gemini-2.5-pro", r.Model())
+			}
+			_, err = r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "review"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q on exit-0 error envelope, got %v", tc.want, err)
+			}
+			if len(events) != 1 || events[0].Error == "" {
+				t.Fatalf("expected metered error event, got %+v", events)
+			}
+		})
+	}
+}
+
+func TestAgyPlanOmitsModeFlagAndClaudeUsesInlineJSONSchema(t *testing.T) {
+	var agyPlanArgs, agyEditArgs []string
+	agyRunner, err := agent.NewAgy(agent.PresetConfig{Model: "gemini-2.5-pro"},
+		agent.WithExec(func(_ context.Context, _ string, _ string, _ string, args ...string) ([]byte, error) {
+			if agyPlanArgs == nil {
+				agyPlanArgs = slices.Clone(args)
+			} else {
+				agyEditArgs = slices.Clone(args)
+			}
+			return []byte(`{"status":"SUCCESS","result":"ok"}`), nil
+		}))
+	if err != nil {
+		t.Fatalf("NewAgy: %v", err)
+	}
+	if _, err := agyRunner.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "plan"}); err != nil {
+		t.Fatalf("agy plan Run: %v", err)
+	}
+	if slices.Contains(agyPlanArgs, "--mode") {
+		t.Fatalf("expected agy ModePlan to omit --mode (avoiding interactive plan pause), got %v", agyPlanArgs)
+	}
+	if !slices.Contains(agyPlanArgs, "--sandbox") {
+		t.Fatalf("expected agy ModePlan to run with --sandbox, got %v", agyPlanArgs)
+	}
+
+	if _, err := agyRunner.Run(context.Background(), agent.Request{Mode: agent.ModeEdit, Prompt: "edit"}); err != nil {
+		t.Fatalf("agy edit Run: %v", err)
+	}
+	if slices.Contains(agyEditArgs, "--sandbox") {
+		t.Fatalf("expected agy ModeEdit to omit --sandbox so worktree test commands can run, got %v", agyEditArgs)
+	}
+	if !slices.Contains(agyEditArgs, "--dangerously-skip-permissions") || !slices.Contains(agyEditArgs, "auto") {
+		t.Fatalf("expected agy ModeEdit to pass --mode auto --dangerously-skip-permissions, got %v", agyEditArgs)
+	}
+
+	var claudeArgs []string
+	claudeRunner, err := agent.NewClaudeCode(agent.PresetConfig{Model: "sonnet"},
+		agent.WithExec(func(_ context.Context, _ string, _ string, _ string, args ...string) ([]byte, error) {
+			claudeArgs = slices.Clone(args)
+			return []byte(`{"result":"{\"ok\":true}"}`), nil
+		}))
+	if err != nil {
+		t.Fatalf("NewClaudeCode: %v", err)
+	}
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"ok": map[string]any{"type": "boolean"}},
+		"required":   []string{"ok"},
+	}
+	if _, err := claudeRunner.Run(context.Background(), agent.Request{
+		Mode:       agent.ModePlan,
+		Prompt:     "check",
+		JSONSchema: schema,
+	}); err != nil {
+		t.Fatalf("claude Run: %v", err)
+	}
+	idx := slices.Index(claudeArgs, "--json-schema")
+	if idx < 0 || idx+1 >= len(claudeArgs) {
+		t.Fatalf("expected --json-schema in claude args, got %v", claudeArgs)
+	}
+	var parsedSchema map[string]any
+	if err := json.Unmarshal([]byte(claudeArgs[idx+1]), &parsedSchema); err != nil {
+		t.Fatalf("expected inline JSON string after --json-schema (not file path), got %q: %v", claudeArgs[idx+1], err)
+	}
+}
+
+func TestInstalledCLIFlagContracts(t *testing.T) {
+	checks := []struct {
+		binary string
+		flags  []string
+	}{
+		{
+			binary: "agy",
+			flags:  []string{"--output-format", "--sandbox", "--disable-slash-commands", "--mode", "--dangerously-skip-permissions", "--model", "--effort", "--print-timeout", "--json-schema", "--print"},
+		},
+		{
+			binary: "claude",
+			flags:  []string{"--print", "--output-format", "--disable-slash-commands", "--permission-mode", "--model", "--effort", "--json-schema"},
+		},
+	}
+
+	for _, tc := range checks {
+		t.Run(tc.binary, func(t *testing.T) {
+			path, err := exec.LookPath(tc.binary)
+			if err != nil {
+				t.Skipf("%s not installed on PATH", tc.binary)
+			}
+			out, err := exec.Command(path, "--help").CombinedOutput()
+			if err != nil {
+				t.Skipf("%s --help unavailable in current environment: %v", tc.binary, err)
+			}
+			helpText := string(out)
+			for _, flag := range tc.flags {
+				if !strings.Contains(helpText, flag) {
+					t.Errorf("%s --help does not advertise preset flag %q", tc.binary, flag)
+				}
+			}
+		})
 	}
 }

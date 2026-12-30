@@ -173,15 +173,19 @@ func BuildAgent(cfg config.ProvidersFile, name string, opts Options) (*agent.Run
 		return nil, err
 	}
 	pcfg := agent.PresetConfig{
-		Name:      resolvedName,
-		Binary:    prof.Command,
-		Args:      prof.Args,
-		Model:     prof.Model,
-		Effort:    prof.Effort,
-		LocalOnly: prof.IsLocalOnly(),
-		Timeout:   prof.ParsedTimeout(defaultAgentTimeout),
-		Env:       prof.Env,
-		Observer:  opts.Observer,
+		Name:        resolvedName,
+		Binary:      prof.Command,
+		Args:        prof.Args,
+		PlanModeArg: prof.PlanModeArg,
+		EditModeArg: prof.EditModeArg,
+		PlanArgs:    prof.PlanArgs,
+		EditArgs:    prof.EditArgs,
+		Model:       prof.Model,
+		Effort:      prof.Effort,
+		LocalOnly:   prof.IsLocalOnly(),
+		Timeout:     prof.ParsedTimeout(defaultAgentTimeout),
+		Env:         prof.Env,
+		Observer:    opts.Observer,
 	}
 
 	switch kind {
@@ -205,6 +209,8 @@ func BuildAgent(cfg config.ProvidersFile, name string, opts Options) (*agent.Run
 			ArgsTemplate: prof.Args,
 			PlanModeArg:  prof.PlanModeArg,
 			EditModeArg:  prof.EditModeArg,
+			PlanArgs:     prof.PlanArgs,
+			EditArgs:     prof.EditArgs,
 			Model:        prof.Model,
 			Effort:       prof.Effort,
 			OutputParser: prof.OutputParser,

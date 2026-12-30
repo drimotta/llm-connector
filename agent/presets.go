@@ -10,15 +10,19 @@ import (
 // PresetConfig configures any built-in coding-agent preset (agy, claude-code,
 // codex, opencode). Leaving Binary or Args empty uses the preset defaults.
 type PresetConfig struct {
-	Name      string
-	Binary    string
-	Args      []string
-	Model     string
-	Effort    string
-	LocalOnly bool
-	Timeout   time.Duration
-	Env       map[string]string
-	Observer  meter.Observer
+	Name        string
+	Binary      string
+	Args        []string
+	PlanModeArg string
+	EditModeArg string
+	PlanArgs    []string
+	EditArgs    []string
+	Model       string
+	Effort      string
+	LocalOnly   bool
+	Timeout     time.Duration
+	Env         map[string]string
+	Observer    meter.Observer
 }
 
 func presetValue(val, fallback string) string {
@@ -38,14 +42,14 @@ func presetArgs(args, fallback []string) []string {
 // NewAgy constructs the built-in Antigravity (`agy`) CLI preset.
 func NewAgy(cfg PresetConfig, opts ...Option) (*Runner, error) {
 	return NewGeneric(GenericConfig{
-		Name: presetValue(cfg.Name, "agy"),
-		Kind: "agy",
+		Name:   presetValue(cfg.Name, "agy"),
+		Kind:   "agy",
 		Binary: presetValue(cfg.Binary, "agy"),
 		ArgsTemplate: presetArgs(cfg.Args, []string{
 			"--output-format", "json",
-			"--sandbox",
 			"--disable-slash-commands",
 			"--mode", "{{mode}}",
+			"{{mode_args}}",
 			"--model", "{{model}}",
 			"--effort", "{{effort}}",
 			"--print-timeout", "{{timeout}}",
@@ -55,8 +59,13 @@ func NewAgy(cfg PresetConfig, opts ...Option) (*Runner, error) {
 			// the prompt value.
 			"--print={{prompt}}",
 		}),
-		PlanModeArg:  "plan",
-		EditModeArg:  "accept-edits",
+		// Omit --mode in ModePlan (passing --mode plan pauses waiting for human
+		// approval) while sandboxing read-only inspection; use --mode auto +
+		// --dangerously-skip-permissions in ModeEdit for unattended worktree edits.
+		PlanModeArg:  strings.TrimSpace(cfg.PlanModeArg),
+		EditModeArg:  presetValue(cfg.EditModeArg, "auto"),
+		PlanArgs:     presetArgs(cfg.PlanArgs, []string{"--sandbox"}),
+		EditArgs:     presetArgs(cfg.EditArgs, []string{"--dangerously-skip-permissions"}),
 		Model:        cfg.Model,
 		Effort:       cfg.Effort,
 		OutputParser: "json",
@@ -77,12 +86,18 @@ func NewClaudeCode(cfg PresetConfig, opts ...Option) (*Runner, error) {
 		ArgsTemplate: presetArgs(cfg.Args, []string{
 			"-p",
 			"--output-format", "json",
+			"--disable-slash-commands",
 			"--permission-mode", "{{mode}}",
+			"{{mode_args}}",
 			"--model", "{{model}}",
-			"--json-schema", "{{schema_path}}",
+			"--effort", "{{effort}}",
+			// Claude Code expects an inline JSON Schema string rather than a file path.
+			"--json-schema", "{{schema_json}}",
 		}),
-		PlanModeArg:  "plan",
-		EditModeArg:  "acceptEdits",
+		PlanModeArg:  presetValue(cfg.PlanModeArg, "plan"),
+		EditModeArg:  presetValue(cfg.EditModeArg, "acceptEdits"),
+		PlanArgs:     cfg.PlanArgs,
+		EditArgs:     cfg.EditArgs,
 		Model:        cfg.Model,
 		Effort:       cfg.Effort,
 		OutputParser: "json",
@@ -104,12 +119,15 @@ func NewCodex(cfg PresetConfig, opts ...Option) (*Runner, error) {
 			"exec",
 			"--json",
 			"--sandbox", "{{mode}}",
+			"{{mode_args}}",
 			"--model", "{{model}}",
 			"--output-schema", "{{schema_path}}",
 			"-",
 		}),
-		PlanModeArg:  "read-only",
-		EditModeArg:  "workspace-write",
+		PlanModeArg:  presetValue(cfg.PlanModeArg, "read-only"),
+		EditModeArg:  presetValue(cfg.EditModeArg, "workspace-write"),
+		PlanArgs:     cfg.PlanArgs,
+		EditArgs:     cfg.EditArgs,
 		Model:        cfg.Model,
 		Effort:       cfg.Effort,
 		OutputParser: "ndjson",
@@ -130,11 +148,15 @@ func NewOpenCode(cfg PresetConfig, opts ...Option) (*Runner, error) {
 		ArgsTemplate: presetArgs(cfg.Args, []string{
 			"run",
 			"--format", "json",
+			"--agent", "{{mode}}",
+			"{{mode_args}}",
 			"--model", "{{model}}",
 			"{{prompt}}",
 		}),
-		PlanModeArg:  "plan",
-		EditModeArg:  "build",
+		PlanModeArg:  presetValue(cfg.PlanModeArg, "plan"),
+		EditModeArg:  presetValue(cfg.EditModeArg, "build"),
+		PlanArgs:     cfg.PlanArgs,
+		EditArgs:     cfg.EditArgs,
 		Model:        cfg.Model,
 		Effort:       cfg.Effort,
 		OutputParser: "ndjson",

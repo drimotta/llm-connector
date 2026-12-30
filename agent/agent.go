@@ -77,6 +77,8 @@ type GenericConfig struct {
 	ArgsTemplate []string
 	PlanModeArg  string
 	EditModeArg  string
+	PlanArgs     []string
+	EditArgs     []string
 	Model        string
 	Effort       string
 	OutputParser string // "json" (default), "ndjson", or "text"
@@ -89,17 +91,18 @@ type GenericConfig struct {
 
 // Runner invokes a configured external coding-agent CLI and emits audit events.
 type Runner struct {
-	name      string
-	kind      string
-	binary    string
-	model     string
-	localOnly bool
-	timeout   time.Duration
-	parser    string
-	stdinMode bool
-	observer  meter.Observer
-	execFn    ExecFunc
-	buildArgs func(req Request, schemaPath string) (string, []string)
+	name       string
+	kind       string
+	binary     string
+	model      string
+	localOnly  bool
+	timeout    time.Duration
+	parser     string
+	stdinMode  bool
+	usesSchema bool
+	observer   meter.Observer
+	execFn     ExecFunc
+	buildArgs  func(req Request, schemaPath, schemaJSON string) (string, []string)
 }
 
 // NewGeneric constructs a config-driven external CLI runner.
@@ -130,31 +133,43 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 		return nil, fmt.Errorf("agent %q unsupported output_parser %q (use json, ndjson, or text)", name, parser)
 	}
 	planMode := cfg.PlanModeArg
-	if planMode == "" {
+	// Preserve empty PlanModeArg when PlanArgs supplies mode-specific flags (such
+	// as agy read-only runs where passing `--mode plan` blocks on interactive approval).
+	if planMode == "" && len(cfg.PlanArgs) == 0 {
 		planMode = "plan"
 	}
 	editMode := cfg.EditModeArg
-	if editMode == "" {
+	if editMode == "" && len(cfg.EditArgs) == 0 {
 		editMode = "accept-edits"
+	}
+	usesSchemaPath := false
+	for _, tok := range cfg.ArgsTemplate {
+		if strings.Contains(tok, "{{schema_path}}") {
+			usesSchemaPath = true
+			break
+		}
 	}
 
 	r := &Runner{
-		name:      name,
-		kind:      kind,
-		binary:    bin,
-		model:     strings.TrimSpace(cfg.Model),
-		localOnly: cfg.LocalOnly,
-		timeout:   timeout,
-		parser:    parser,
-		stdinMode: cfg.StdinMode,
-		observer:  cfg.Observer,
+		name:       name,
+		kind:       kind,
+		binary:     bin,
+		model:      strings.TrimSpace(cfg.Model),
+		localOnly:  cfg.LocalOnly,
+		timeout:    timeout,
+		parser:     parser,
+		stdinMode:  cfg.StdinMode,
+		usesSchema: usesSchemaPath,
+		observer:   cfg.Observer,
 		execFn: func(ctx context.Context, workdir, stdin, name string, args ...string) ([]byte, error) {
 			return defaultExec(ctx, workdir, stdin, cfg.Env, name, args...)
 		},
-		buildArgs: func(req Request, schemaPath string) (string, []string) {
+		buildArgs: func(req Request, schemaPath, schemaJSON string) (string, []string) {
 			modeVal := planMode
+			modeExtra := cfg.PlanArgs
 			if req.Mode == ModeEdit {
 				modeVal = editMode
+				modeExtra = cfg.EditArgs
 			}
 			repl := map[string]string{
 				"{{mode}}":        modeVal,
@@ -162,6 +177,7 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 				"{{effort}}":      strings.TrimSpace(cfg.Effort),
 				"{{timeout}}":     timeout.String(),
 				"{{schema_path}}": schemaPath,
+				"{{schema_json}}": schemaJSON,
 				"{{prompt}}":      req.Prompt,
 			}
 			// Use a single-pass replacer so prompt text containing literal
@@ -172,11 +188,16 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 				"{{effort}}", repl["{{effort}}"],
 				"{{timeout}}", repl["{{timeout}}"],
 				"{{schema_path}}", repl["{{schema_path}}"],
+				"{{schema_json}}", repl["{{schema_json}}"],
 				"{{prompt}}", repl["{{prompt}}"],
 			)
-			args := make([]string, 0, len(cfg.ArgsTemplate))
+			args := make([]string, 0, len(cfg.ArgsTemplate)+len(modeExtra))
 			for i := 0; i < len(cfg.ArgsTemplate); i++ {
 				tok := cfg.ArgsTemplate[i]
+				if tok == "{{mode_args}}" {
+					args = append(args, modeExtra...)
+					continue
+				}
 				// Omit optional flag+value pairs when the placeholder expands empty
 				// so CLIs do not receive dangling flags like `--model ""`.
 				if strings.HasPrefix(tok, "-") && i+1 < len(cfg.ArgsTemplate) {
@@ -206,7 +227,13 @@ func NewGeneric(cfg GenericConfig, opts ...Option) (*Runner, error) {
 	return r, nil
 }
 
-func (r *Runner) Name() string    { return r.name }
+// Name returns the configured provider profile name for this runner.
+func (r *Runner) Name() string { return r.name }
+
+// Model returns the configured model identifier passed to the external CLI.
+func (r *Runner) Model() string { return r.model }
+
+// LocalOnly reports whether this runner is restricted to local-only execution.
 func (r *Runner) LocalOnly() bool { return r.localOnly }
 
 // HealthCheck verifies the configured CLI binary exists on PATH (or at its
@@ -253,24 +280,27 @@ func (r *Runner) Run(ctx context.Context, req Request) (resp Response, err error
 		defer cancel()
 	}
 
-	var schemaPath string
+	var schemaPath, schemaJSON string
 	if len(req.JSONSchema) > 0 {
-		tmpDir, tmpErr := os.MkdirTemp("", "llm-connector-schema-*")
-		if tmpErr != nil {
-			return Response{}, fmt.Errorf("create schema temp dir: %w", tmpErr)
-		}
-		defer os.RemoveAll(tmpDir)
-		schemaPath = filepath.Join(tmpDir, "schema.json")
 		rawSchema, marshalErr := json.Marshal(req.JSONSchema)
 		if marshalErr != nil {
 			return Response{}, fmt.Errorf("marshal json schema: %w", marshalErr)
 		}
-		if writeErr := os.WriteFile(schemaPath, rawSchema, 0o600); writeErr != nil {
-			return Response{}, fmt.Errorf("write json schema: %w", writeErr)
+		schemaJSON = string(rawSchema)
+		if r.usesSchema {
+			tmpDir, tmpErr := os.MkdirTemp("", "llm-connector-schema-*")
+			if tmpErr != nil {
+				return Response{}, fmt.Errorf("create schema temp dir: %w", tmpErr)
+			}
+			defer os.RemoveAll(tmpDir)
+			schemaPath = filepath.Join(tmpDir, "schema.json")
+			if writeErr := os.WriteFile(schemaPath, rawSchema, 0o600); writeErr != nil {
+				return Response{}, fmt.Errorf("write json schema: %w", writeErr)
+			}
 		}
 	}
 
-	bin, args := r.buildArgs(req, schemaPath)
+	bin, args := r.buildArgs(req, schemaPath, schemaJSON)
 	stdin := ""
 	if r.stdinMode {
 		stdin = req.Prompt
@@ -285,10 +315,16 @@ func (r *Runner) Run(ctx context.Context, req Request) (resp Response, err error
 	case "text":
 		return Response{Content: strings.TrimSpace(rawStr), Raw: rawStr}, nil
 	case "ndjson":
-		content, usage := parseNDJSON(rawStr)
+		content, usage, parseErr := parseNDJSON(rawStr)
+		if parseErr != nil {
+			return Response{Usage: usage.Normalize(), Raw: rawStr}, fmt.Errorf("agent %s failed: %w", r.name, parseErr)
+		}
 		return Response{Content: content, Usage: usage.Normalize(), Raw: rawStr}, nil
 	default:
-		content, usage := parseJSONEnvelope(rawStr)
+		content, usage, parseErr := parseJSONEnvelope(rawStr)
+		if parseErr != nil {
+			return Response{Usage: usage.Normalize(), Raw: rawStr}, fmt.Errorf("agent %s failed: %w", r.name, parseErr)
+		}
 		return Response{Content: content, Usage: usage.Normalize(), Raw: rawStr}, nil
 	}
 }
@@ -328,7 +364,7 @@ func defaultExec(ctx context.Context, workdir, stdin string, extraEnv map[string
 	return stdout.Bytes(), nil
 }
 
-func parseJSONEnvelope(raw string) (string, meter.Usage) {
+func parseJSONEnvelope(raw string) (string, meter.Usage, error) {
 	trimmed := strings.TrimSpace(raw)
 	env, ok := decodeJSONObject(trimmed)
 	if !ok {
@@ -356,13 +392,47 @@ func parseJSONEnvelope(raw string) (string, meter.Usage) {
 		}
 	}
 	if !ok {
-		return trimmed, meter.Usage{}
+		return trimmed, meter.Usage{}, nil
+	}
+	usage := extractUsage(env)
+	if err := checkEnvelopeError(env); err != nil {
+		return "", usage, err
 	}
 	content := extractContent(env)
 	if content == "" {
 		content = trimmed
 	}
-	return content, extractUsage(env)
+	return content, usage, nil
+}
+
+func checkEnvelopeError(env map[string]any) error {
+	// CLIs such as claude and agy can exit 0 while reporting provider/quota/auth
+	// failures inside the JSON envelope (`is_error: true` or `status: "ERROR"`).
+	if isErr, ok := env["is_error"].(bool); ok && isErr {
+		detail := extractContent(env)
+		if detail == "" {
+			if errStr, ok := env["error"].(string); ok {
+				detail = errStr
+			}
+		}
+		if detail == "" {
+			detail = "unknown CLI error"
+		}
+		return fmt.Errorf("CLI envelope reported is_error=true: %s", detail)
+	}
+	if status, ok := env["status"].(string); ok {
+		s := strings.TrimSpace(status)
+		if s != "" && !strings.EqualFold(s, "SUCCESS") && !strings.EqualFold(s, "OK") && !strings.EqualFold(s, "COMPLETED") {
+			detail := extractContent(env)
+			if detail == "" {
+				if errStr, ok := env["error"].(string); ok {
+					detail = errStr
+				}
+			}
+			return fmt.Errorf("CLI envelope status %q: %s", s, detail)
+		}
+	}
+	return nil
 }
 
 func decodeJSONObject(s string) (map[string]any, bool) {
@@ -373,9 +443,10 @@ func decodeJSONObject(s string) (map[string]any, bool) {
 	return env, true
 }
 
-func parseNDJSON(raw string) (string, meter.Usage) {
+func parseNDJSON(raw string) (string, meter.Usage, error) {
 	var lastText string
 	var total meter.Usage
+	var envErr error
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || !strings.HasPrefix(line, "{") {
@@ -384,6 +455,9 @@ func parseNDJSON(raw string) (string, meter.Usage) {
 		var ev map[string]any
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
+		}
+		if err := checkEnvelopeError(ev); err != nil {
+			envErr = err
 		}
 		if text := extractContent(ev); text != "" {
 			lastText = text
@@ -401,10 +475,13 @@ func parseNDJSON(raw string) (string, meter.Usage) {
 		}
 		total = total.Add(extractUsage(ev))
 	}
+	if envErr != nil {
+		return "", total, envErr
+	}
 	if lastText == "" {
 		lastText = strings.TrimSpace(raw)
 	}
-	return lastText, total
+	return lastText, total, nil
 }
 
 func extractContent(m map[string]any) string {

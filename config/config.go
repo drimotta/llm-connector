@@ -43,6 +43,8 @@ type ProviderProfile struct {
 	Args         []string          `yaml:"args,omitempty"`
 	PlanModeArg  string            `yaml:"plan_mode_arg,omitempty"`
 	EditModeArg  string            `yaml:"edit_mode_arg,omitempty"`
+	PlanArgs     []string          `yaml:"plan_args,omitempty"`
+	EditArgs     []string          `yaml:"edit_args,omitempty"`
 	OutputParser string            `yaml:"output_parser,omitempty"`
 	StdinMode    *bool             `yaml:"stdin_mode,omitempty"`
 	Effort       string            `yaml:"effort,omitempty"`

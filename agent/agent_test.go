@@ -150,7 +150,7 @@ func TestPresetsBuildExpectedFlags(t *testing.T) {
 			},
 			mode:      agent.ModePlan,
 			wantBin:   "agy",
-			wantFlags: []string{"--print", "--mode", "plan", "--model", "gemini-2.5-pro", "--effort", "high"},
+			wantFlags: []string{"--output-format", "json", "--mode", "plan", "--model", "gemini-2.5-pro", "--effort", "high", "--print=go!"},
 		},
 		{
 			name: "claude-code edit",
@@ -205,6 +205,34 @@ func TestPresetsBuildExpectedFlags(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAgyAttachesPromptToPrintFlagAtEndAndDoesNotDoubleExpand(t *testing.T) {
+	var gotStdin string
+	var gotArgs []string
+	prompt := "keep literal {{model}} and {{mode}} tokens"
+	r, err := agent.NewAgy(agent.PresetConfig{Model: "gemini-2.5-pro", Effort: "high"},
+		agent.WithExec(func(_ context.Context, _ string, stdin, _ string, args ...string) ([]byte, error) {
+			gotStdin = stdin
+			gotArgs = args
+			return []byte(`{"result":"ok"}`), nil
+		}))
+	if err != nil {
+		t.Fatalf("NewAgy failed: %v", err)
+	}
+	if _, err := r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: prompt}); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if gotStdin != "" {
+		t.Fatalf("expected empty stdin when prompt is passed via --print={{prompt}}, got %q", gotStdin)
+	}
+	if slices.Contains(gotArgs, "--print") {
+		t.Fatalf("expected no standalone --print flag that can swallow --output-format, got %v", gotArgs)
+	}
+	wantLast := "--print=" + prompt
+	if len(gotArgs) == 0 || gotArgs[len(gotArgs)-1] != wantLast {
+		t.Fatalf("last arg = %q, want %q (args=%v)", gotArgs[len(gotArgs)-1], wantLast, gotArgs)
 	}
 }
 

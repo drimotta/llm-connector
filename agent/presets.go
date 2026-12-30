@@ -42,7 +42,6 @@ func NewAgy(cfg PresetConfig, opts ...Option) (*Runner, error) {
 		Kind: "agy",
 		Binary: presetValue(cfg.Binary, "agy"),
 		ArgsTemplate: presetArgs(cfg.Args, []string{
-			"--print",
 			"--output-format", "json",
 			"--sandbox",
 			"--disable-slash-commands",
@@ -51,13 +50,17 @@ func NewAgy(cfg PresetConfig, opts ...Option) (*Runner, error) {
 			"--effort", "{{effort}}",
 			"--print-timeout", "{{timeout}}",
 			"--json-schema", "{{schema_path}}",
+			// Attach the prompt directly to --print at the end; a bare --print
+			// before --output-format causes agy to consume "--output-format" as
+			// the prompt value.
+			"--print={{prompt}}",
 		}),
 		PlanModeArg:  "plan",
 		EditModeArg:  "accept-edits",
 		Model:        cfg.Model,
 		Effort:       cfg.Effort,
 		OutputParser: "json",
-		StdinMode:    true,
+		StdinMode:    false,
 		LocalOnly:    cfg.LocalOnly,
 		Timeout:      cfg.Timeout,
 		Env:          cfg.Env,

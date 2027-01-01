@@ -482,6 +482,49 @@ func TestAgentModelAccessorAndEnvelopeErrorOnExitZero(t *testing.T) {
 			}
 		})
 	}
+
+	// Non-error statuses in NDJSON progress streams and domain payloads must not false-positive.
+	t.Run("ndjson intermediate progress statuses succeed", func(t *testing.T) {
+		ndjson := strings.Join([]string{
+			`{"type":"turn.started","status":"in_progress"}`,
+			`{"type":"item.updated","status":"running"}`,
+			`{"type":"item.completed","item":{"type":"agent_message","text":"all done"}}`,
+			`{"type":"turn.completed","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}`,
+		}, "\n")
+		r, err := agent.NewCodex(agent.PresetConfig{Model: "o4-mini"}, agent.WithExec(func(_ context.Context, _ string, _ string, _ string, _ ...string) ([]byte, error) {
+			return []byte(ndjson), nil
+		}))
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		resp, err := r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "go"})
+		if err != nil {
+			t.Fatalf("expected intermediate NDJSON statuses to succeed, got %v", err)
+		}
+		if resp.Content != "all done" {
+			t.Fatalf("resp.Content = %q, want all done", resp.Content)
+		}
+	})
+
+	t.Run("domain json with non-error status field succeeds", func(t *testing.T) {
+		r, err := agent.NewGeneric(agent.GenericConfig{
+			Name:         "domain-cli",
+			Binary:       "domain-cli",
+			OutputParser: "json",
+		}, agent.WithExec(func(_ context.Context, _ string, _ string, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"status":"PASS","result":"verified"}`), nil
+		}))
+		if err != nil {
+			t.Fatalf("NewGeneric: %v", err)
+		}
+		resp, err := r.Run(context.Background(), agent.Request{Mode: agent.ModePlan, Prompt: "check"})
+		if err != nil {
+			t.Fatalf("expected non-error domain status PASS to succeed, got %v", err)
+		}
+		if resp.Content != "verified" {
+			t.Fatalf("resp.Content = %q, want verified", resp.Content)
+		}
+	})
 }
 
 func TestAgyPlanOmitsModeFlagAndClaudeUsesInlineJSONSchema(t *testing.T) {

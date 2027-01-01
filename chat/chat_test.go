@@ -486,7 +486,8 @@ func TestAnthropicChatStructuredOutputAndJSONMode(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"model": "claude-sonnet-4-20250514",
 				"content": [
-					{"type": "tool_use", "id": "tu_struct", "name": "__structured_output", "input": {"verdict": "APPROVE", "score": 5}}
+					{"type": "tool_use", "id": "tu_struct", "name": "__structured_output", "input": {"verdict": "APPROVE", "score": 5}},
+					{"type": "text", "text": "Trailing conversational note that must not corrupt JSON."}
 				],
 				"usage": {"input_tokens": 25, "output_tokens": 12}
 			}`))
@@ -570,6 +571,15 @@ func TestGeminiChatSanitizesUnsupportedSchemaKeywords(t *testing.T) {
 		"type":                 "object",
 		"additionalProperties": false,
 		"properties": map[string]any{
+			"default": map[string]any{
+				"type":    "string",
+				"default": "fallback",
+			},
+			"examples": map[string]any{
+				"type":     "array",
+				"examples": []string{"ex1"},
+				"items":    map[string]any{"type": "string"},
+			},
 			"nested": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -604,5 +614,17 @@ func TestGeminiChatSanitizesUnsupportedSchemaKeywords(t *testing.T) {
 	rawWire, _ := json.Marshal(wireSchema)
 	if strings.Contains(string(rawWire), "additionalProperties") || strings.Contains(string(rawWire), "$schema") {
 		t.Fatalf("expected unsupported Gemini schema keywords stripped, got %s", string(rawWire))
+	}
+	props, _ := wireSchema["properties"].(map[string]any)
+	defProp, hasDef := props["default"].(map[string]any)
+	exProp, hasEx := props["examples"].(map[string]any)
+	if !hasDef || !hasEx {
+		t.Fatalf("expected user-defined properties named 'default' and 'examples' preserved, got %#v", props)
+	}
+	if _, leaked := defProp["default"]; leaked {
+		t.Fatalf("expected schema keyword 'default' stripped inside property schema, got %#v", defProp)
+	}
+	if _, leaked := exProp["examples"]; leaked {
+		t.Fatalf("expected schema keyword 'examples' stripped inside property schema, got %#v", exProp)
 	}
 }

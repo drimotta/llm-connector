@@ -421,15 +421,18 @@ func checkEnvelopeError(env map[string]any) error {
 		return fmt.Errorf("CLI envelope reported is_error=true: %s", detail)
 	}
 	if status, ok := env["status"].(string); ok {
-		s := strings.TrimSpace(status)
-		if s != "" && !strings.EqualFold(s, "SUCCESS") && !strings.EqualFold(s, "OK") && !strings.EqualFold(s, "COMPLETED") {
+		// Match explicit terminal failure statuses rather than rejecting every
+		// non-SUCCESS string so NDJSON progress events ("in_progress", "running")
+		// and domain JSON payloads ("PASS", "open") are never false positives.
+		switch strings.ToUpper(strings.TrimSpace(status)) {
+		case "ERROR", "FAILED", "FAILURE", "TIMEOUT", "CANCELLED", "CANCELED", "ABORTED":
 			detail := extractContent(env)
 			if detail == "" {
 				if errStr, ok := env["error"].(string); ok {
 					detail = errStr
 				}
 			}
-			return fmt.Errorf("CLI envelope status %q: %s", s, detail)
+			return fmt.Errorf("CLI envelope status %q: %s", strings.TrimSpace(status), detail)
 		}
 	}
 	return nil

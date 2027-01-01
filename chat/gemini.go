@@ -216,6 +216,18 @@ func sanitizeGeminiSchema(in map[string]any) map[string]any {
 		switch k {
 		case "$schema", "$id", "additionalProperties", "default", "examples":
 			continue
+		case "properties", "$defs", "definitions":
+			// Keys inside properties/$defs/definitions are user-defined field or
+			// definition names (e.g., a JSON field literally named "default" or
+			// "examples"); preserve every key and only sanitize each child schema.
+			if propMap, ok := v.(map[string]any); ok {
+				cp := make(map[string]any, len(propMap))
+				for propName, propSchema := range propMap {
+					cp[propName] = sanitizeGeminiSchemaValue(propSchema)
+				}
+				out[k] = cp
+				continue
+			}
 		}
 		out[k] = sanitizeGeminiSchemaValue(v)
 	}

@@ -179,6 +179,7 @@ func (a *Anthropic) Chat(ctx context.Context, req ChatRequest) (resp ChatRespons
 	}
 
 	var text strings.Builder
+	var structuredJSON string
 	out := ChatResponse{
 		Model: firstNonEmpty(parsed.Model, a.base.model),
 		Usage: meter.Usage{
@@ -193,15 +194,20 @@ func (a *Anthropic) Chat(ctx context.Context, req ChatRequest) (resp ChatRespons
 			text.WriteString(blk.Text)
 		case "tool_use":
 			if len(req.JSONSchema) > 0 && blk.Name == anthropicStructuredTool {
+				// Store structured tool input separately so trailing text blocks
+				// returned by Anthropic cannot concatenate onto and corrupt the JSON.
 				if rawJSON, marshalErr := json.Marshal(blk.Input); marshalErr == nil {
-					text.Reset()
-					text.Write(rawJSON)
+					structuredJSON = string(rawJSON)
 				}
 				continue
 			}
 			out.ToolCalls = append(out.ToolCalls, ToolCall{ID: blk.ID, Name: blk.Name, Arguments: blk.Input})
 		}
 	}
-	out.Content = text.String()
+	if structuredJSON != "" {
+		out.Content = structuredJSON
+	} else {
+		out.Content = text.String()
+	}
 	return out, nil
 }
